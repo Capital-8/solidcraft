@@ -1,31 +1,35 @@
-//! How a panel's parameters flatten: where each point of the panel's parameter space lies once
-//! its neutral surface, the surface the flat pattern is a development of, is laid flat. A panel
-//! keeps its region in its own surface's parameters, so the surface's flow (its parameter
-//! lines) maps exactly to the flat and back.
+//! How a panel's parameters flatten: the kernel's chart of the panel's surface at the depth of
+//! its neutral surface (`solidcore::develop::chart`), read in the sheet's parameters. A panel
+//! keeps its region in its own surface's parameters, so the surface's flow (its parameter lines)
+//! maps exactly to the flat and back.
 //!
-//! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
+//! The sheet's rolls and cones are the kernel's cylinder and cone on the identity frame, a cone's
+//! apex at the origin. The sheet's parameters are the kernel's relabelled exactly: a roll's
+//! (along the axis, angle) are the kernel's `(v, u)`, and its flat's two coordinates exchange the
+//! same way; a cone's (distance `s` from the apex along a ruling, angle `y`) are the kernel's
+//! `(-y, s cos α)`, and its flat is the kernel's. A plane's chart in its own orthonormal
+//! coordinates is the identity, so a planar panel's region is its flat as drawn.
+//!
+//! Not upstream (SolidCraft's sheet development, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::det;
-use std::f64::consts::{FRAC_PI_2, TAU};
+use solidcore::SolidError;
+use solidcore::develop::DevelopFailure;
+use solidcore::develop::chart::Chart;
+use solidcore::develop::face::{FlatEdge, flat_edge};
+use solidcore::eval::{Curve2, Frame, Surface as Placed};
+use solidcore::kernel::Kernel;
+use solidcore::math::{Vec2, det};
+use solidcore::prism::profile::{Loop2, MAX_BEZIER_CTRL, Region2, Seg2};
+use std::f64::consts::FRAC_PI_2;
 
-use super::plane::{Planar, from_angle};
-use super::seg::SegMeasure;
+use super::plane::Planar;
 use super::{PanelRefusal, Sheet, Surface};
-use solidcore::math::Vec2;
-use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
-/// A segment a map does not keep is followed by chords, or cubic pieces, this close to it (mm).
-const CHORD_TOL: f64 = 1e-4;
-
-/// Most cubic pieces a line across a cone's parameters is followed by ([`spiral`]): more than a
-/// sheet under 10⁹ mm across ever needs. A line that needs more is refused
-/// ([`PanelRefusal::ConeSpiral`]), so every spiral is followed within [`CHORD_TOL`].
-const MAX_SPIRAL_PIECES: usize = 4096;
-
-/// Parameters this close are one: a line of one angle on a cone, or of one distance.
-const PARAM_TOL: f64 = 1e-12;
+/// How close (mm) a curve the chart does not keep exactly (any curve on a cone but a ruling or a
+/// circle round its axis) is followed in the flat: every span's proved bound is within it.
+const FOLLOW_TOL: f64 = 1e-4;
 
 /// Where a roll's neutral surface lies through the thickness, as a K-factor: at mid-thickness.
 /// A roll is formed, not braked, so the rule's K (its press brake's) is not a roll's. DIN 6935
@@ -35,166 +39,156 @@ const PARAM_TOL: f64 = 1e-12;
 /// at that K.
 pub(crate) const ROLL_K: f64 = 0.5;
 
+/// The frame the sheet's rolls and cones are placed on: their parameters name no place in space.
+const AXES: Frame = Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+
 /// From a panel's parameters to its neutral surface laid flat.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Flatten {
     /// A planar panel: its parameters are its plane's coordinates, and the neutral surface has
     /// its shape.
     Same,
-    /// A cylinder: length along the axis stays, and the angle round it becomes arc length on
-    /// the neutral circle of this radius. The map is affine, so a line stays a line, a circular
-    /// arc becomes exact elliptical conics, and every Bezier and conic keeps its kind.
-    Roll { radius: f64 },
-    /// A cone: (distance from the apex along a ruling, angle round the axis) to polar
-    /// coordinates in the flat, the distance moved by `shift` (the neutral surface's offset
-    /// along the rulings) and the angle scaled by `scale` (the sine of the half angle). A line of
-    /// one angle (a ruling) stays a line, a line of one distance (a circle round the axis)
-    /// becomes an arc about the apex, and any other line becomes a spiral, followed by cubic
-    /// pieces ([`spiral`]); anything else is followed by chords.
-    Cone { shift: f64, scale: f64 },
+    /// A cylinder's chart at its neutral radius: length along the axis stays, and the angle round
+    /// it becomes arc length on the neutral circle.
+    Roll(Chart),
+    /// A cone's chart at its neutral surface, a sector about the apex, with the cosine of its half
+    /// angle, which takes the sheet's distance along a ruling to the kernel's height on the axis.
+    Cone { chart: Chart, cos: f64 },
 }
 
 impl Flatten {
     pub(crate) fn of(surface: &Surface, sheet: &Sheet) -> Result<Flatten, PanelRefusal> {
-        let (t, k) = (sheet.thickness, ROLL_K);
-        match surface {
+        let t = sheet.thickness;
+        // The neutral surface lies ROLL_K x T from the inside, along the surface's outward normal.
+        let depth = |material_inward: bool| if material_inward { -(1.0 - ROLL_K) * t } else { ROLL_K * t };
+        match *surface {
             Surface::Plane => Ok(Flatten::Same),
-            &Surface::Cylinder { radius, material_inward } => {
-                // The neutral surface lies ROLL_K x T from the inside of the roll.
-                let neutral = if material_inward { radius - (1.0 - k) * t } else { radius + k * t };
-                if !(radius > 0.0 && neutral > 0.0 && neutral.is_finite()) {
-                    return Err(PanelRefusal::RollRadius);
-                }
-                Ok(Flatten::Roll { radius: neutral })
+            Surface::Cylinder { radius, material_inward } => {
+                Chart::of(&Placed::Cylinder { frame: AXES, radius }, depth(material_inward)).map(Flatten::Roll).map_err(refusal)
             }
-            &Surface::Cone { half_angle, material_inward } => {
-                if !(half_angle > 0.0 && half_angle < FRAC_PI_2) {
+            Surface::Cone { half_angle, material_inward } => {
+                // The sheet's cone opens one way; the kernel's half angle is signed.
+                if !(half_angle > 0.0) {
                     return Err(PanelRefusal::ConeHalfAngle);
                 }
-                // Offset along the normal by h, a cone's apex moves along the axis and every
-                // point's distance from it along its ruling changes by h / tan(half angle).
-                let h = if material_inward { -(1.0 - k) * t } else { k * t };
-                Ok(Flatten::Cone { shift: h / det::tan(half_angle), scale: det::sin(half_angle) })
+                let placed = Placed::Cone { frame: AXES, radius_at_origin: 0.0, half_angle };
+                let chart = Chart::of(&placed, depth(material_inward)).map_err(refusal)?;
+                Ok(Flatten::Cone { chart, cos: det::cos(half_angle) })
             }
         }
     }
 
-    pub(crate) fn point(&self, p: Vec2) -> Vec2 {
-        match *self {
-            Flatten::Same => p,
-            Flatten::Roll { radius } => Vec2::new(p.x, p.y * radius),
-            Flatten::Cone { shift, scale } => from_angle(p.y * scale) * (p.x + shift),
+    /// The flat point of the panel's parameters `p`.
+    pub(crate) fn point(&self, p: Vec2) -> Result<Vec2, PanelRefusal> {
+        match self {
+            Flatten::Same => Ok(p),
+            Flatten::Roll(chart) => chart.point([p.y, p.x]).map(swap).map_err(refusal),
+            Flatten::Cone { chart, cos } => chart.point(cone_uv(p, *cos)).map_err(refusal),
         }
     }
 
     /// The parameters of a point of the neutral surface laid flat: [`Flatten::point`] undone. A
     /// cone's angle is the one nearest `near` (radians round its axis).
-    pub(crate) fn param(&self, p: Vec2, near: f64) -> Vec2 {
-        match *self {
-            Flatten::Same => p,
-            Flatten::Roll { radius } => Vec2::new(p.x, p.y / radius),
-            Flatten::Cone { shift, scale } => {
-                let turn = det::atan2(p.y, p.x);
-                let turn = turn + ((near * scale - turn) / TAU).round() * TAU;
-                Vec2::new(p.len() - shift, turn / scale)
-            }
+    pub(crate) fn param(&self, p: Vec2, near: f64) -> Result<Vec2, PanelRefusal> {
+        match self {
+            Flatten::Same => Ok(p),
+            Flatten::Roll(chart) => chart.param(swap(p), 0.0).map(|[u, v]| Vec2::new(v, u)).map_err(refusal),
+            Flatten::Cone { chart, cos } => chart.param(p, -near).map(|[u, v]| Vec2::new(v / *cos, -u)).map_err(refusal),
         }
     }
 
-    /// The parameter direction `v` at `p`, flattened (the map's derivative there), as a unit
-    /// vector.
-    pub(crate) fn dir(&self, p: Vec2, v: Vec2) -> Option<Vec2> {
-        match *self {
-            Flatten::Same => v.normalized(),
-            Flatten::Roll { radius } => Vec2::new(v.x, v.y * radius).normalized(),
-            Flatten::Cone { shift, scale } => {
-                let out = from_angle(p.y * scale);
-                (out * v.x + out.perp() * ((p.x + shift) * scale * v.y)).normalized()
-            }
+    /// The parameter direction `v` at `p`, flattened (the chart's derivative there), as a unit
+    /// vector; `None` where it has no length.
+    pub(crate) fn dir(&self, p: Vec2, v: Vec2) -> Result<Option<Vec2>, PanelRefusal> {
+        let along = |[du, dv]: [Vec2; 2], [a, b]: [f64; 2]| du * a + dv * b;
+        match self {
+            Flatten::Same => Ok(v.normalized()),
+            Flatten::Roll(chart) => chart.jacobian([p.y, p.x]).map(|j| swap(along(j, [v.y, v.x])).normalized()).map_err(refusal),
+            Flatten::Cone { chart, cos } => chart.jacobian(cone_uv(p, *cos)).map(|j| along(j, [-v.y, v.x * *cos]).normalized()).map_err(refusal),
         }
     }
 
     /// The region flattened, and for every segment of each of its loops the index of the
     /// segment of the panel's own loop it came from: an arc on a roll becomes several conics,
-    /// a line across a cone's parameters several cubics, and any other curve the map does not
-    /// keep chords.
+    /// and any curve on a cone but a ruling or a circle round its axis several cubics, each
+    /// proved within [`FOLLOW_TOL`] of its image.
     pub(crate) fn region(&self, r: &Region2) -> Result<(Region2, Vec<Vec<usize>>), PanelRefusal> {
-        if let Flatten::Cone { shift, .. } = *self {
-            for lp in std::iter::once(&r.outer).chain(&r.holes) {
-                // Its least x by a box that holds it (see [`super::layout::loop_box`]).
-                if !(super::layout::loop_box(lp).min.x + shift > 0.0) {
-                    return Err(PanelRefusal::ConeApex);
-                }
-            }
-        }
-        if let Flatten::Cone { shift, scale } = *self {
-            // Every line [`Flatten::seg`] follows by a spiral, within its piece budget.
-            for s in std::iter::once(&r.outer).chain(&r.holes).flat_map(|lp| &lp.segs) {
-                if let Seg2::Line { a, b } = *s
-                    && is_spiral(a, b)
-                    && spiral_pieces(a, b, shift, scale) > MAX_SPIRAL_PIECES as f64
-                {
-                    return Err(PanelRefusal::ConeSpiral);
-                }
-            }
-        }
+        let kernel = Kernel::default();
         let mut origins = Vec::new();
-        let mut map_loop = |lp: &Loop2| {
+        let mut map_loop = |lp: &Loop2| -> Result<Loop2, PanelRefusal> {
             let (mut segs, mut from) = (Vec::new(), Vec::new());
             for (i, s) in lp.segs.iter().enumerate() {
                 let before = segs.len();
-                self.seg(s, &mut segs);
+                self.seg(&kernel, s, &mut segs)?;
                 from.extend(std::iter::repeat_n(i, segs.len() - before));
             }
             origins.push(from);
-            Loop2 { segs }
+            Ok(Loop2 { segs })
         };
-        let outer = map_loop(&r.outer);
-        let holes = r.holes.iter().map(&mut map_loop).collect();
+        let outer = map_loop(&r.outer)?;
+        let holes = r.holes.iter().map(&mut map_loop).collect::<Result<_, _>>()?;
         Ok((Region2 { outer, holes }, origins))
     }
 
-    fn seg(&self, s: &Seg2, out: &mut Vec<Seg2>) {
-        match (self, *s) {
-            (Flatten::Same, _) => out.push(*s),
-            (Flatten::Roll { .. }, Seg2::Arc { center, radius, start, sweep }) => {
-                out.extend(arc_as_conics(center, radius, start, sweep).iter().map(|c| self.controls(c)));
+    /// The flat image of one segment of a panel's region, appended to `out`: each of its Bézier
+    /// spans laid flat by the kernel ([`flat_edge`]).
+    fn seg(&self, kernel: &Kernel, s: &Seg2, out: &mut Vec<Seg2>) -> Result<(), PanelRefusal> {
+        let (chart, labels) = match self {
+            Flatten::Same => {
+                out.push(*s);
+                return Ok(());
             }
-            // An affine map keeps every Bezier and conic: its control points move.
-            (Flatten::Roll { .. }, _) => out.push(self.controls(s)),
-            (&Flatten::Cone { .. }, Seg2::Line { a, b }) if (a.y - b.y).abs() <= PARAM_TOL => {
-                out.push(Seg2::Line { a: self.point(a), b: self.point(b) });
+            Flatten::Roll(chart) => (chart, Labels::Roll),
+            Flatten::Cone { chart, cos } => (chart, Labels::Cone(*cos)),
+        };
+        // A segment the kernel's profile cannot read (an arc past two turns, a Bézier of no
+        // degree) has no spans.
+        let spans = s.spans().ok_or(PanelRefusal::ChartRefused)?;
+        for span in &spans {
+            let uv: Vec<[f64; 3]> = span.iter().map(|h| labels.uv(*h)).collect();
+            match flat_edge(kernel, chart, &bezier(&uv), FOLLOW_TOL).map_err(refusal)? {
+                FlatEdge::Seg { seg, .. } => out.push(labels.flat(&seg)),
+                FlatEdge::Curve { curve, .. } => out.push(labels.flat(&rebuilt(s, &curve).ok_or(PanelRefusal::ChartRefused)?)),
+                FlatEdge::Spans { spans, .. } => out.extend(spans.iter().map(|f| labels.flat(&f.seg()))),
             }
-            (&Flatten::Cone { shift, scale }, Seg2::Line { a, b }) if (a.x - b.x).abs() <= PARAM_TOL => {
-                out.push(Seg2::Arc { center: Vec2::ZERO, radius: a.x + shift, start: a.y * scale, sweep: (b.y - a.y) * scale });
-            }
-            (&Flatten::Cone { shift, scale }, Seg2::Line { a, b }) => {
-                out.extend(spiral(a, b, shift, scale));
-            }
-            (&Flatten::Cone { shift, .. }, _) => {
-                // Chords close enough in the flat: an angle step moves a point by its distance
-                // from the apex times the step.
-                let reach = 1.0 + s.start().x.abs().max(s.end().x.abs()) + shift.abs();
-                let pts: Vec<Vec2> = s.polyline(CHORD_TOL / reach).into_iter().map(|p| self.point(p)).collect();
-                out.extend(pts.windows(2).filter_map(|w| match w {
-                    [a, b] => Some(Seg2::Line { a: *a, b: *b }),
-                    _ => None,
-                }));
-            }
+        }
+        Ok(())
+    }
+}
+
+/// How the sheet's parameters and flat are the kernel's (see the module header).
+#[derive(Clone, Copy)]
+enum Labels {
+    /// The two coordinates exchanged, in the parameters and in the flat.
+    Roll,
+    /// `(s, y) -> (-y, s cos α)` in the parameters, with `cos α`; the flat as it is.
+    Cone(f64),
+}
+
+impl Labels {
+    /// A homogeneous control point `(x w, y w, w)` of the sheet's parameters as the kernel's:
+    /// both relabellings are linear, so they act on homogeneous coordinates as on points.
+    fn uv(self, [x, y, w]: [f64; 3]) -> [f64; 3] {
+        match self {
+            Labels::Roll => [y, x, w],
+            Labels::Cone(cos) => [-y, x * cos, w],
         }
     }
 
-    /// A segment with its control points mapped: exact for an affine map.
-    fn controls(&self, s: &Seg2) -> Seg2 {
-        let m = |p: Vec2| self.point(p);
-        match *s {
-            Seg2::Line { a, b } => Seg2::Line { a: m(a), b: m(b) },
-            Seg2::Arc { .. } => *s,
-            Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: m(p0), p1: m(p1), p2: m(p2), p3: m(p3) },
-            Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: m(a), apex: m(apex), b: m(b), w },
-            Seg2::Bezier { n, mut p } => {
+    /// A segment of the kernel's flat as the sheet's.
+    fn flat(self, s: &Seg2) -> Seg2 {
+        match (self, *s) {
+            (Labels::Cone(_), _) => *s,
+            (Labels::Roll, Seg2::Line { a, b }) => Seg2::Line { a: swap(a), b: swap(b) },
+            // Exchanging the coordinates reflects the arc in the line y = x.
+            (Labels::Roll, Seg2::Arc { center, radius, start, sweep }) => {
+                Seg2::Arc { center: swap(center), radius, start: FRAC_PI_2 - start, sweep: -sweep }
+            }
+            (Labels::Roll, Seg2::Cubic { p0, p1, p2, p3 }) => Seg2::Cubic { p0: swap(p0), p1: swap(p1), p2: swap(p2), p3: swap(p3) },
+            (Labels::Roll, Seg2::Conic { a, apex, b, w }) => Seg2::Conic { a: swap(a), apex: swap(apex), b: swap(b), w },
+            (Labels::Roll, Seg2::Bezier { n, mut p }) => {
                 for q in p.iter_mut().take(usize::from(n) + 1) {
-                    *q = m(*q);
+                    *q = swap(*q);
                 }
                 Seg2::Bezier { n, p }
             }
@@ -202,131 +196,171 @@ impl Flatten {
     }
 }
 
-/// A line from `a` to `b` across both of a cone's parameters (distance from the apex, angle round
-/// the axis), flattened by [`Flatten::Cone`]'s `shift` and `scale`: an Archimedean spiral, its
-/// distance from the apex `r = r₀ + t Δr` and its angle `θ = θ₀ + t Δθ` both running evenly along
-/// the line's `t`. No rational curve is a spiral, so it is followed by cubic pieces over equal
-/// steps of `t`, each with the spiral's point and rate at both its ends (Hermite). A piece over a
-/// step `h` lies within `h⁴/384 · max|c⁗|` of the spiral `c` at the same `t` (the cubic's
-/// remainder), and `c⁗ = (Δθ⁴ r − 4 i Δθ³ Δr) e^{iθ}`, so `|c⁗| ≤ |Δθ|³ √(Δθ² r² + 16 Δr²)` at
-/// the line's furthest `r`, one of its ends: it takes as many pieces as keep that within
-/// [`CHORD_TOL`], which the pieces still are from the spiral, not on it.
-fn spiral(a: Vec2, b: Vec2, shift: f64, scale: f64) -> Vec<Seg2> {
-    let (dr, dt) = (b.x - a.x, (b.y - a.y) * scale);
-    // Past the budget only where [`Flatten::region`] has refused the panel already.
-    let n = spiral_pieces(a, b, shift, scale).min(MAX_SPIRAL_PIECES as f64) as usize;
-    // The spiral's point, and its rate along the line's t, a fraction t of the way along.
-    let at = |t: f64| {
-        let p = a * (1.0 - t) + b * t;
-        let out = from_angle(p.y * scale);
-        (out * (p.x + shift), out * dr + out.perp() * ((p.x + shift) * dt))
+/// The kernel's `(u, v)` of a cone's parameters `(s, y)`.
+fn cone_uv(p: Vec2, cos: f64) -> [f64; 2] {
+    [-p.y, p.x * cos]
+}
+
+/// A point with its two coordinates exchanged: a roll's relabelling, its own inverse.
+fn swap(p: Vec2) -> Vec2 {
+    Vec2::new(p.y, p.x)
+}
+
+/// One Bézier span, as homogeneous control points, as the kernel's pcurve on `[0, 1]`: a
+/// B-spline where every weight is 1, a rational one otherwise.
+fn bezier(h: &[[f64; 3]]) -> Curve2 {
+    let degree = h.len().saturating_sub(1);
+    let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+    if h.iter().all(|c| c[2] == 1.0) {
+        Curve2::Spline { knots, points: h.iter().map(|&[x, y, _]| [x, y]).collect() }
+    } else {
+        Curve2::RationalSpline { knots, homogeneous: h.to_vec() }
+    }
+}
+
+/// One span of `s` laid flat by a linear chart (`curve`, the span's control points mapped), as a
+/// segment of the kind `s` is: a conic for a span of an arc or a conic, else the Bézier of its
+/// kind. `None` for a curve that is not one span of that kind.
+fn rebuilt(s: &Seg2, curve: &Curve2) -> Option<Seg2> {
+    let point = |&[x, y, w]: &[f64; 3]| if w == 1.0 { Vec2::new(x, y) } else { Vec2::new(x / w, y / w) };
+    let h: Vec<[f64; 3]> = match curve {
+        Curve2::Spline { points, .. } => points.iter().map(|&[x, y]| [x, y, 1.0]).collect(),
+        Curve2::RationalSpline { homogeneous, .. } => homogeneous.clone(),
     };
-    (0..n)
-        .map(|k| {
-            let (t0, t1) = (k as f64 / n as f64, if k + 1 == n { 1.0 } else { (k + 1) as f64 / n as f64 });
-            let ((p0, d0), (p3, d3)) = (at(t0), at(t1));
-            let step = (t1 - t0) / 3.0;
-            Seg2::Cubic { p0, p1: p0 + d0 * step, p2: p3 - d3 * step, p3 }
-        })
-        .collect()
-}
-
-/// Whether [`Flatten::seg`] follows the line from `a` to `b` on a cone by a [`spiral`]: it runs
-/// across both parameters (its guards' order, a NaN taking the spiral too).
-fn is_spiral(a: Vec2, b: Vec2) -> bool {
-    !((a.y - b.y).abs() <= PARAM_TOL) && !((a.x - b.x).abs() <= PARAM_TOL)
-}
-
-/// How many cubic pieces keep the [`spiral`] from `a` to `b` within [`CHORD_TOL`] by the
-/// Hermite remainder's bound: at least one, whatever the bound (a NaN one too); not capped.
-fn spiral_pieces(a: Vec2, b: Vec2, shift: f64, scale: f64) -> f64 {
-    let (dr, dt) = (b.x - a.x, (b.y - a.y) * scale);
-    let far = (a.x + shift).abs().max((b.x + shift).abs());
-    let fourth = det::powi(dt.abs(), 3) * (dt * dt * far * far + 16.0 * dr * dr).sqrt();
-    det::powf(fourth / (384.0 * CHORD_TOL), 0.25).ceil().max(1.0)
-}
-
-/// A circular arc as rational quadratic pieces of at most a quarter turn each: exact, and kept
-/// exact by any affine map.
-pub(crate) fn arc_as_conics(center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<Seg2> {
-    let n = (sweep.abs() / FRAC_PI_2).ceil().clamp(1.0, 8.0) as usize;
-    let step = sweep / n as f64;
-    (0..n)
-        .map(|i| {
-            let a0 = start + step * i as f64;
-            let half = step / 2.0;
-            Seg2::Conic {
-                a: center + from_angle(a0) * radius,
-                apex: center + from_angle(a0 + half) * (radius / det::cos(half)),
-                b: center + from_angle(a0 + step) * radius,
-                w: det::cos(half),
+    match (s, h.as_slice()) {
+        (Seg2::Arc { .. } | Seg2::Conic { .. }, [a, apex, b]) => Some(Seg2::Conic { a: point(a), apex: point(apex), b: point(b), w: apex[2] }),
+        (Seg2::Line { .. }, [a, b]) => Some(Seg2::Line { a: point(a), b: point(b) }),
+        (Seg2::Cubic { .. }, [p0, p1, p2, p3]) => Some(Seg2::Cubic { p0: point(p0), p1: point(p1), p2: point(p2), p3: point(p3) }),
+        (&Seg2::Bezier { n, .. }, _) if h.len() == usize::from(n) + 1 && h.len() <= MAX_BEZIER_CTRL => {
+            let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+            for (q, c) in p.iter_mut().zip(&h) {
+                *q = point(c);
             }
-        })
-        .collect()
+            Some(Seg2::Bezier { n, p })
+        }
+        _ => None,
+    }
+}
+
+/// The sheet's refusal for the kernel's: every [`DevelopFailure`] named, so a new one fails to
+/// compile here rather than drift to a reason.
+fn refusal(e: SolidError) -> PanelRefusal {
+    let Some(why) = e.develop_failure() else {
+        return PanelRefusal::ChartRefused;
+    };
+    match why {
+        DevelopFailure::Radius { .. } | DevelopFailure::NeutralRadius { .. } => PanelRefusal::RollRadius,
+        DevelopFailure::HalfAngle { .. } => PanelRefusal::ConeHalfAngle,
+        DevelopFailure::BehindApex { .. } | DevelopFailure::PastApex { .. } | DevelopFailure::AtApex => PanelRefusal::ConeApex,
+        DevelopFailure::NotCertified { .. } => PanelRefusal::ConeSpiral,
+        DevelopFailure::NotFinite => PanelRefusal::NotFinite,
+        // None of these comes from a plane, a cylinder or a cone and the curves of a region.
+        DevelopFailure::NotDevelopable { .. }
+        | DevelopFailure::NotExactClass
+        | DevelopFailure::NoExactImage
+        | DevelopFailure::DegenerateAxes
+        | DevelopFailure::FrameNotOrthonormal
+        | DevelopFailure::EdgeNoLength
+        | DevelopFailure::EdgesDiffer { .. }
+        | DevelopFailure::NotRuling { .. }
+        | DevelopFailure::NoLoops
+        | DevelopFailure::LoopOpen { .. }
+        | DevelopFailure::VertexGap { .. }
+        | DevelopFailure::NoCertifiedInverse { .. }
+        | DevelopFailure::NotSpline
+        | DevelopFailure::CurvatureNotZero { .. }
+        | DevelopFailure::Crease { .. }
+        | DevelopFailure::OffSurface { .. }
+        | DevelopFailure::Singular { .. }
+        | DevelopFailure::SegmentCrossesLoop { .. }
+        | DevelopFailure::PastFocal { .. }
+        | DevelopFailure::KnotLine { .. }
+        | DevelopFailure::NoCertifiedReach { .. } => PanelRefusal::ChartRefused,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Flatten, PanelRefusal, spiral_pieces};
-    use crate::flat::plane::Planar;
-    use solidcore::math::Vec2;
+    use super::{FOLLOW_TOL, Flatten, ROLL_K};
+    use crate::flat::plane::{Planar, from_angle};
+    use crate::flat::{Sheet, Surface};
+    use solidcore::math::{Vec2, det};
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
-    /// A line across both of a cone's parameters flattens to the spiral it is, followed by cubic
-    /// pieces. On a cone of scale 1/2 and no shift, the line from (100, 0) to (200, 1) runs from
-    /// radius 100 at 0 rad to radius 200 at 0.5 rad: Δr = 100, Δθ = 0.5. The spiral's fourth
-    /// derivative is at most 0.5³ √(0.5² · 200² + 16 · 100²) = 0.125 √170000 = 51.539, so a piece
-    /// over 1/n of the line is within 51.539 / (384 n⁴) of it: 1.036e-4 for n = 6, and 5.59e-5 for
-    /// n = 7, the first within 1e-4. Each piece is checked at nine points against the spiral at
-    /// the same place along the line. The single chord it was, from (100, 0) to
-    /// 200 (cos 0.5, sin 0.5), lay 12.66 mm from it at its middle.
-    #[test]
-    fn a_line_across_a_cones_parameters_flattens_to_its_spiral() {
-        let cone = Flatten::Cone { shift: 0.0, scale: 0.5 };
-        let (a, b) = (Vec2::new(100.0, 0.0), Vec2::new(200.0, 1.0));
-        let mut out = Vec::new();
-        cone.seg(&Seg2::Line { a, b }, &mut out);
-        assert_eq!(out.len(), 7, "{out:?}");
-        for (k, s) in out.iter().enumerate() {
-            assert!(matches!(s, Seg2::Cubic { .. }), "{s:?}");
-            for i in 0..=8 {
-                let x = f64::from(i) / 8.0;
-                let off = s.point_at(x).dist(cone.point(a.lerp(b, (k as f64 + x) / 7.0)));
-                assert!(off <= 5.6e-5, "piece {k} at {x}: {off}");
-            }
-        }
-        assert_eq!(out.first().map(Seg2::start), Some(cone.point(a)));
-        assert_eq!(out.last().map(Seg2::end), Some(cone.point(b)));
+    const T: f64 = 2.0;
+
+    fn sheet() -> Sheet {
+        Sheet { thickness: T, k_factor: 0.4, ..Sheet::default() }
     }
 
-    /// A spiral past the piece budget is refused, not followed less closely. On a cone laid flat
-    /// at scale 1, the line from (10¹⁰, 0) to (2·10¹⁰, 6) has Δr = 10¹⁰, Δθ = 6 and its furthest
-    /// point 2·10¹⁰ from the apex: its fourth derivative is bounded by
-    /// 6³ √(6² · 4·10²⁰ + 16 · 10²⁰) = 216 · √(1.6·10²²) = 2.732·10¹³, so it needs
-    /// ⌈(2.732·10¹³ / (384 · 10⁻⁴))^¼⌉ = 5165 pieces, past 4096. The same triangle 100 times
-    /// smaller has a bound 100 times less, 2.732·10¹¹, and needs
-    /// ⌈(2.732·10¹¹ / (384 · 10⁻⁴))^¼⌉ = 1634: it is laid flat, its other two sides a line (one
-    /// angle) and an arc (one distance).
+    fn one_loop(segs: Vec<Seg2>) -> Region2 {
+        Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+    }
+
+    /// A line on a roll lands bit for bit where the roll's closed form `(x, y N)` puts its ends,
+    /// `N` the neutral radius, with the material either way.
     #[test]
-    fn a_spiral_past_the_piece_budget_is_refused() {
-        let cone = Flatten::Cone { shift: 0.0, scale: 1.0 };
-        let triangle = |s: f64| Region2 {
-            outer: Loop2 {
-                segs: vec![
-                    Seg2::Line { a: Vec2::new(1e10 * s, 0.0), b: Vec2::new(2e10 * s, 0.0) },
-                    Seg2::Line { a: Vec2::new(2e10 * s, 0.0), b: Vec2::new(2e10 * s, 6.0) },
-                    Seg2::Line { a: Vec2::new(2e10 * s, 6.0), b: Vec2::new(1e10 * s, 0.0) },
-                ],
-            },
-            holes: Vec::new(),
+    fn a_line_on_a_roll_flattens_bit_for_bit_as_its_closed_form() {
+        for (inward, neutral) in [(false, 40.0 + ROLL_K * T), (true, 40.0 - (1.0 - ROLL_K) * T)] {
+            let map = Flatten::of(&Surface::Cylinder { radius: 40.0, material_inward: inward }, &sheet()).unwrap();
+            let (a, b) = (Vec2::new(12.5, 0.1), Vec2::new(-3.25, 1.7));
+            let (flat, from) = map.region(&one_loop(vec![Seg2::Line { a, b }])).unwrap();
+            let closed = |p: Vec2| Vec2::new(p.x, p.y * neutral);
+            let [Seg2::Line { a: fa, b: fb }] = flat.outer.segs.as_slice() else { panic!("{flat:?}") };
+            for (got, want) in [(fa, closed(a)), (fb, closed(b))] {
+                assert_eq!((got.x.to_bits(), got.y.to_bits()), (want.x.to_bits(), want.y.to_bits()), "{inward}: {got:?} vs {want:?}");
+            }
+            assert_eq!(from, vec![vec![0]]);
+        }
+    }
+
+    /// A cone's point lands within 4 ulp of its distance from the apex of the closed form:
+    /// `s + h / tan α` from the apex, at the angle `y sin α`.
+    #[test]
+    fn a_cone_point_flattens_within_four_ulp_of_its_closed_form() {
+        for half_angle in [0.1, 0.5, 1.2] {
+            for inward in [false, true] {
+                let map = Flatten::of(&Surface::Cone { half_angle, material_inward: inward }, &sheet()).unwrap();
+                let h = if inward { -(1.0 - ROLL_K) * T } else { ROLL_K * T };
+                for p in [Vec2::new(40.0, 0.0), Vec2::new(90.0, 5.5), Vec2::new(65.0, -2.0), Vec2::new(1234.5, 3.0)] {
+                    let rho = p.x + h / det::tan(half_angle);
+                    let want = from_angle(p.y * det::sin(half_angle)) * rho;
+                    let got = map.point(p).unwrap();
+                    let ulp = 4.0 * f64::EPSILON * rho;
+                    assert!((got.x - want.x).abs() <= ulp && (got.y - want.y).abs() <= ulp, "{half_angle} {inward} {p:?}: {got:?} vs {want:?}");
+                }
+            }
+        }
+    }
+
+    /// A line across both of a cone's parameters flattens to the spiral it is, followed by cubics
+    /// each proved within [`FOLLOW_TOL`] of it: each checked at nine points against the spiral
+    /// at the same place along the line, read back from the cubic's ends' angles (the angle runs
+    /// evenly along the line).
+    #[test]
+    fn a_slanted_line_on_a_cone_flattens_within_its_bound_of_the_spiral() {
+        let half_angle = std::f64::consts::FRAC_PI_6;
+        let map = Flatten::of(&Surface::Cone { half_angle, material_inward: false }, &sheet()).unwrap();
+        let (a, b) = (Vec2::new(100.0, 0.0), Vec2::new(200.0, 1.0));
+        let (sin, shift) = (det::sin(half_angle), ROLL_K * T / det::tan(half_angle));
+        let spiral = |t: f64| {
+            let p = a.lerp(b, t);
+            from_angle(p.y * sin) * (p.x + shift)
         };
-        let pieces = spiral_pieces(Vec2::new(2e10, 6.0), Vec2::new(1e10, 0.0), 0.0, 1.0);
-        assert_eq!(pieces, 5165.0);
-        assert_eq!(cone.region(&triangle(1.0)), Err(PanelRefusal::ConeSpiral));
-        let small = spiral_pieces(Vec2::new(2e8, 6.0), Vec2::new(1e8, 0.0), 0.0, 1.0);
-        assert_eq!(small, 1634.0);
-        let (flat, from) = cone.region(&triangle(0.01)).unwrap();
-        assert_eq!(flat.outer.segs.len(), 1 + 1 + 1634);
-        assert_eq!(from, vec![[vec![0, 1], vec![2; 1634]].concat()]);
+        let along = |q: Vec2| (det::atan2(q.y, q.x) / sin - a.y) / (b.y - a.y);
+        let (flat, from) = map.region(&one_loop(vec![Seg2::Line { a, b }])).unwrap();
+        let segs = &flat.outer.segs;
+        assert!(segs.len() > 1 && segs.iter().all(|s| matches!(s, Seg2::Cubic { .. })), "{segs:?}");
+        assert_eq!(from, vec![vec![0; segs.len()]]);
+        for s in segs {
+            let (t0, t1) = (along(s.start()), along(s.end()));
+            for i in 0..=8 {
+                let x = f64::from(i) / 8.0;
+                let off = s.point_at(x).dist(spiral(t0 + (t1 - t0) * x));
+                assert!(off <= FOLLOW_TOL, "{s:?} at {x}: {off}");
+            }
+        }
+        let (Some(first), Some(last)) = (segs.first(), segs.last()) else { panic!() };
+        assert!(first.start().dist(spiral(0.0)) <= FOLLOW_TOL && last.end().dist(spiral(1.0)) <= FOLLOW_TOL);
     }
 }

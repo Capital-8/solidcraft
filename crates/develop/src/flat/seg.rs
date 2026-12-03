@@ -1,19 +1,17 @@
 //! The measures of a profile segment the development reads beyond the profile's own
 //! ([`solidcore::prism::profile::Seg2`]'s points, ends, reversal and spans): its derivative and its
 //! end tangents, its length, its split at a parameter, the parameter of its point nearest a given
-//! one, and the points of a polyline that follows it; a loop made counter-clockwise, a polygon's
-//! loop, and a region's area.
+//! one; a loop made counter-clockwise, a polygon's loop, and a region's area.
 //!
 //! Not upstream (SolidCraft's planar profiles, moved into the kernel with the sheet development,
 //! docs/layers.md §1). A curve's length is a quadrature, its nearest point a sampled search
-//! refined by Newton's method and its polyline sized from a bound on its second derivative: none
-//! is a certificate, and the development uses them only where it compares within its own
-//! tolerances (a hair of an edge, a point on an outline). A loop's turning and a region's area
-//! are the profile's exact Green terms ([`Loop2::signed_area`]).
+//! refined by Newton's method: neither is a certificate, and the development uses them only
+//! where it compares within its own tolerances (a hair of an edge, a point on an outline). A
+//! loop's turning and a region's area are the profile's exact Green terms
+//! ([`Loop2::signed_area`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::math::det;
 use std::f64::consts::TAU;
 
 use super::plane::{Planar, X, from_angle};
@@ -35,9 +33,6 @@ const SPLIT_MARGIN: f64 = 1e-9;
 
 /// Samples [`SegMeasure::closest_param`] starts from.
 const CLOSEST_SAMPLES: usize = 64;
-
-/// Most points [`SegMeasure::polyline`] takes for one segment.
-const MAX_POLYLINE: usize = 4096;
 
 /// The control points `p[0..=n]` of a Bézier segment, its degree held to 1 through
 /// [`MAX_BEZIER_DEGREE`].
@@ -138,8 +133,6 @@ pub(crate) trait SegMeasure {
     /// The parameter of its point nearest `p`: exact for a line and an arc, a search refined by
     /// Newton's method for any other curve.
     fn closest_param(&self, p: Vec2) -> f64;
-    /// Points along it from its start to its end whose chords keep about `tol` of it.
-    fn polyline(&self, tol: f64) -> Vec<Vec2>;
 }
 
 impl SegMeasure for Seg2 {
@@ -293,46 +286,6 @@ impl SegMeasure for Seg2 {
             }
         }
         t
-    }
-
-    fn polyline(&self, tol: f64) -> Vec<Vec2> {
-        let pieces = |x: f64| {
-            let n = x.ceil();
-            if n >= MAX_POLYLINE as f64 {
-                MAX_POLYLINE
-            } else if n >= 2.0 {
-                n as usize
-            } else {
-                2
-            }
-        };
-        let points = |n: usize| (0..=n).map(|i| self.point_at(i as f64 / n as f64)).collect();
-        match *self {
-            Seg2::Line { a, b } => vec![a, b],
-            Seg2::Arc { radius, sweep, .. } => {
-                let tol = tol.max(radius.abs() * 1e-6).max(1e-9);
-                let step = if tol < radius { 2.0 * det::acos((1.0 - tol / radius).clamp(-1.0, 1.0)) } else { TAU / 8.0 };
-                points(pieces(sweep.abs() / step.max(1e-6)))
-            }
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                // Chord error of n pieces ≈ max second difference / (8 n²).
-                let bow = (p0 - p1 * 2.0 + p2).len().max((p1 - p2 * 2.0 + p3).len()) * 6.0;
-                points(pieces((bow / (8.0 * tol.max(1e-9))).sqrt()))
-            }
-            Seg2::Conic { a, apex, b, w } => {
-                let bow = (a - apex * 2.0 + b).len() * 2.0 * w.max(1.0);
-                points(pieces((bow / (8.0 * tol.max(1e-9))).sqrt()))
-            }
-            Seg2::Bezier { n, ref p } => {
-                // Second derivative ≤ n(n−1) × the largest second difference of the controls.
-                let c = bez(n, p);
-                let n = f64::from(n);
-                let d2 = c.iter().zip(c.iter().skip(1)).zip(c.iter().skip(2)).map(|((a, b), d)| (*a - *b * 2.0 + *d).len()).fold(0.0, f64::max)
-                    * n
-                    * (n - 1.0);
-                points(pieces((d2 / (8.0 * tol.max(1e-9))).sqrt()))
-            }
-        }
     }
 }
 

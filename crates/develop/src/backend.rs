@@ -36,6 +36,8 @@ fn panel_refusal(r: ops::PanelRefusal) -> PanelRefusal {
         ops::PanelRefusal::ConeApex => PanelRefusal::ConeApex,
         ops::PanelRefusal::CutUnplaced => PanelRefusal::CutUnplaced,
         ops::PanelRefusal::ConeSpiral => PanelRefusal::ConeSpiral,
+        ops::PanelRefusal::NotFinite => PanelRefusal::NotFinite,
+        ops::PanelRefusal::ChartRefused => PanelRefusal::ChartRefused,
     }
 }
 
