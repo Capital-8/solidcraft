@@ -160,7 +160,7 @@ pub fn fold_face(
             let Seg2::Line { a, b } = inv.seg(seg) else {
                 return Err(no_image());
             };
-            let next = (i + 1) % n;
+            let next = if i + 1 < n { i + 1 } else { 0 };
             let Some(Seg2::Line { a: a_next, .. }) = segs.get(next).map(|s| inv.seg(s)) else {
                 return Err(no_image());
             };

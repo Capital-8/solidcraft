@@ -32,9 +32,9 @@
 //!   becomes an arc about the apex. A bend's zone is its neutral arc's length wide, and its fold
 //!   and unfold are inverses ([`Bent::point`], [`Bent::unwrapped`]). A surface's first fundamental
 //!   form is its closed form.
-//! - Proved within 1e-4 mm, not exactly: any other curve on a cone (a line across both its
-//!   parameters is a spiral in the flat), by the kernel's cubic Hermite spans, each with a bound
-//!   proved by interval enclosures of its derivatives.
+//! - Proved within the chart's follow tolerance (`FOLLOW_TOL`, 1e-4 mm), not exactly: any other
+//!   curve on a cone (a line across both its parameters is a spiral in the flat), by the kernel's
+//!   cubic Hermite spans, each with a bound proved by interval enclosures of its derivatives.
 //! - Followed within a stated distance, not exactly: a rip's edge given only as points by a cubic
 //!   spline through them; a torn end of a zone by a cubic spline checked against its curve at
 //!   samples. Neither is a certificate.

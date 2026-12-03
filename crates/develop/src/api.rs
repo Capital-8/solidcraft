@@ -55,14 +55,16 @@ pub enum PanelRefusal {
     CutUnplaced,
     /// A curve on a cone, other than a ruling or a circle round its axis, that no pieces the flat
     /// takes are proved to follow within its distance (a panel far past any sheet's size):
-    /// refused rather than followed less closely.
+    /// refused rather than followed less closely. The kernel halves a span at most ten times
+    /// (1024 spans per knot span).
     ConeSpiral,
     /// A number of the panel (its radius, its half angle, a point of its region) that is not
     /// finite.
     NotFinite,
     /// A panel the kernel's chart refuses for a reason none of the others names: a segment of its
-    /// region the chart cannot read (an arc past two turns, a Bézier of no degree), or a refusal
-    /// no plane, roll or cone should meet, reported rather than laid wrong.
+    /// region the chart cannot read (an arc past two turns, a Bézier of no degree, a weight not
+    /// above 0), or a refusal no plane, roll or cone should meet, reported rather than laid
+    /// wrong.
     ChartRefused,
 }
 

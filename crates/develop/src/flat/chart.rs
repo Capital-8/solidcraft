@@ -67,6 +67,9 @@ impl Flatten {
                 Chart::of(&Placed::Cylinder { frame: AXES, radius }, depth(material_inward)).map(Flatten::Roll).map_err(refusal)
             }
             Surface::Cone { half_angle, material_inward } => {
+                if !half_angle.is_finite() {
+                    return Err(PanelRefusal::NotFinite);
+                }
                 // The sheet's cone opens one way; the kernel's half angle is signed.
                 if !(half_angle > 0.0) {
                     return Err(PanelRefusal::ConeHalfAngle);
@@ -145,6 +148,9 @@ impl Flatten {
         // degree) has no spans.
         let spans = s.spans().ok_or(PanelRefusal::ChartRefused)?;
         for span in &spans {
+            if span.iter().any(|h| !(h[2] > 0.0)) {
+                return Err(PanelRefusal::ChartRefused);
+            }
             let uv: Vec<[f64; 3]> = span.iter().map(|h| labels.uv(*h)).collect();
             match flat_edge(kernel, chart, &bezier(&uv), FOLLOW_TOL).map_err(refusal)? {
                 FlatEdge::Seg { seg, .. } => out.push(labels.flat(&seg)),
@@ -283,7 +289,7 @@ fn refusal(e: SolidError) -> PanelRefusal {
 mod tests {
     use super::{FOLLOW_TOL, Flatten, ROLL_K};
     use crate::flat::plane::{Planar, from_angle};
-    use crate::flat::{Sheet, Surface};
+    use crate::flat::{PanelRefusal, Sheet, Surface};
     use solidcore::math::{Vec2, det};
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
@@ -326,8 +332,9 @@ mod tests {
                     let rho = p.x + h / det::tan(half_angle);
                     let want = from_angle(p.y * det::sin(half_angle)) * rho;
                     let got = map.point(p).unwrap();
-                    let ulp = 4.0 * f64::EPSILON * rho;
-                    assert!((got.x - want.x).abs() <= ulp && (got.y - want.y).abs() <= ulp, "{half_angle} {inward} {p:?}: {got:?} vs {want:?}");
+                    let ulp = f64::from_bits(rho.to_bits() + 1) - rho;
+                    let tol = 4.0 * ulp;
+                    assert!((got.x - want.x).abs() <= tol && (got.y - want.y).abs() <= tol, "{half_angle} {inward} {p:?}: {got:?} vs {want:?}");
                 }
             }
         }
@@ -362,5 +369,45 @@ mod tests {
         }
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else { panic!() };
         assert!(first.start().dist(spiral(0.0)) <= FOLLOW_TOL && last.end().dist(spiral(1.0)) <= FOLLOW_TOL);
+    }
+
+    /// A cone's parameter direction flattens as the closed form's radial and tangential parts.
+    #[test]
+    fn a_cone_direction_flattens_as_its_closed_form() {
+        let half_angle = 0.5;
+        for inward in [false, true] {
+            let map = Flatten::of(&Surface::Cone { half_angle, material_inward: inward }, &sheet()).unwrap();
+            let h = if inward { -(1.0 - ROLL_K) * T } else { ROLL_K * T };
+            let (sin, shift) = (det::sin(half_angle), h / det::tan(half_angle));
+            for p in [Vec2::new(40.0, 0.5), Vec2::new(90.0, 5.5)] {
+                for v in [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.6, 0.8)] {
+                    let out = from_angle(p.y * sin);
+                    let want = (out * v.x + out.perp() * ((p.x + shift) * sin * v.y)).normalized().unwrap();
+                    let got = map.dir(p, v).unwrap().unwrap();
+                    assert!((got.x - want.x).abs() <= 1e-14 && (got.y - want.y).abs() <= 1e-14, "{inward} {p:?} {v:?}: {got:?} vs {want:?}");
+                }
+            }
+        }
+    }
+
+    /// A line on a cone 2·10¹⁰ mm out, no spans the kernel can prove within FOLLOW_TOL, is refused.
+    #[test]
+    fn a_spiral_no_proved_spans_follow_is_refused() {
+        let map = Flatten::of(&Surface::Cone { half_angle: 1.0, material_inward: false }, &sheet()).unwrap();
+        let (a, b, c) = (Vec2::new(1e10, 0.0), Vec2::new(2e10, 0.0), Vec2::new(2e10, 6.0));
+        let r = one_loop(vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, Seg2::Line { a: c, b: a }]);
+        assert_eq!(map.region(&r), Err(PanelRefusal::ConeSpiral));
+    }
+
+    /// An inward cone's region past its neutral apex is refused; one clear of it is laid flat.
+    #[test]
+    fn a_cone_region_past_its_neutral_apex_is_refused() {
+        let map = Flatten::of(&Surface::Cone { half_angle: 0.5, material_inward: true }, &sheet()).unwrap();
+        let rect = |s0: f64| {
+            let q = [Vec2::new(s0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 1.0), Vec2::new(s0, 1.0)];
+            one_loop((0..4).map(|i| Seg2::Line { a: q[i], b: q[(i + 1) % 4] }).collect())
+        };
+        assert_eq!(map.region(&rect(0.5)), Err(PanelRefusal::ConeApex));
+        assert!(map.region(&rect(5.0)).is_ok());
     }
 }
