@@ -8,6 +8,8 @@
 //! - `tess`, the display-format exception: the display plan and meshes
 //!   (`docs/design/kernel-layer.md` §10 and §13, question 2).
 //! - `p21`, the bounded ISO 10303-21 text parser used by exchange readers.
+//! - `develop`, the chart of a plane, a cylinder or a cone and the curves it lays flat, which the
+//!   sheet model lays its panels with, until a development family takes it.
 //! - `Error`, `face_pair`, `mid_joint` and `mid_sheet`: the midsurface feature's helpers, until a
 //!   Midsurface family takes them.
 //!
@@ -20,6 +22,7 @@ pub mod form_affine;
 
 pub use solidcore_ops::Error;
 pub use solidcore_ops::constraint;
+pub use solidcore_ops::develop;
 pub use solidcore_ops::face_pair;
 /// Source facets and swept profile descriptors, before the importer asks a backend to build bodies.
 pub use solidcore_ops::faceted_exchange;

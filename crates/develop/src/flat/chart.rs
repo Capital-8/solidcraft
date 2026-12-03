@@ -1,7 +1,7 @@
 //! How a panel's parameters flatten: the kernel's chart of the panel's surface at the depth of
-//! its neutral surface (`solidcore::develop::chart`), read in the sheet's parameters. A panel
-//! keeps its region in its own surface's parameters, so the surface's flow (its parameter lines)
-//! maps exactly to the flat and back.
+//! its neutral surface (`solidcore::develop::chart`, called through `solidcore-ops`' `develop`),
+//! read in the sheet's parameters. A panel keeps its region in its own surface's parameters, so
+//! the surface's flow (its parameter lines) maps exactly to the flat and back.
 //!
 //! The sheet's rolls and cones are the kernel's cylinder and cone on the identity frame, a cone's
 //! apex at the origin. The sheet's parameters are the kernel's relabelled exactly: a roll's
@@ -14,14 +14,12 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcore::SolidError;
 use solidcore::develop::DevelopFailure;
-use solidcore::develop::chart::Chart;
-use solidcore::develop::face::{FlatEdge, flat_edge};
-use solidcore::eval::{Curve2, Frame, Surface as Placed};
-use solidcore::kernel::Kernel;
 use solidcore::math::{Vec2, det};
-use solidcore::prism::profile::{Loop2, MAX_BEZIER_CTRL, Region2, Seg2};
+use solidcore::prism::profile::{Loop2, Region2, Seg2};
+use solidcore_record::brep::{Curve2, Frame, Surface as Placed};
+use solidcraft_kernel::services::Error;
+use solidcraft_kernel::services::develop::{FlatEdge, chart_jacobian, chart_param, chart_point, flatten_curves};
 use std::f64::consts::FRAC_PI_2;
 
 use super::plane::Planar;
@@ -42,18 +40,19 @@ pub(crate) const ROLL_K: f64 = 0.5;
 /// The frame the sheet's rolls and cones are placed on: their parameters name no place in space.
 const AXES: Frame = Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
 
-/// From a panel's parameters to its neutral surface laid flat.
+/// From a panel's parameters to its neutral surface laid flat. The kernel refuses a roll's or a
+/// cone's chart (its radius, its neutral radius) where it is first used.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Flatten {
     /// A planar panel: its parameters are its plane's coordinates, and the neutral surface has
     /// its shape.
     Same,
-    /// A cylinder's chart at its neutral radius: length along the axis stays, and the angle round
+    /// A cylinder laid flat at its neutral depth: length along the axis stays, and the angle round
     /// it becomes arc length on the neutral circle.
-    Roll(Chart),
-    /// A cone's chart at its neutral surface, a sector about the apex, with the cosine of its half
+    Roll { surface: Placed, depth: f64 },
+    /// A cone laid flat at its neutral depth, a sector about the apex, with the cosine of its half
     /// angle, which takes the sheet's distance along a ruling to the kernel's height on the axis.
-    Cone { chart: Chart, cos: f64 },
+    Cone { surface: Placed, depth: f64, cos: f64 },
 }
 
 impl Flatten {
@@ -64,7 +63,7 @@ impl Flatten {
         match *surface {
             Surface::Plane => Ok(Flatten::Same),
             Surface::Cylinder { radius, material_inward } => {
-                Chart::of(&Placed::Cylinder { frame: AXES, radius }, depth(material_inward)).map(Flatten::Roll).map_err(refusal)
+                Ok(Flatten::Roll { surface: Placed::Cylinder { frame: AXES, radius }, depth: depth(material_inward) })
             }
             Surface::Cone { half_angle, material_inward } => {
                 if !half_angle.is_finite() {
@@ -74,9 +73,8 @@ impl Flatten {
                 if !(half_angle > 0.0) {
                     return Err(PanelRefusal::ConeHalfAngle);
                 }
-                let placed = Placed::Cone { frame: AXES, radius_at_origin: 0.0, half_angle };
-                let chart = Chart::of(&placed, depth(material_inward)).map_err(refusal)?;
-                Ok(Flatten::Cone { chart, cos: det::cos(half_angle) })
+                let surface = Placed::Cone { frame: AXES, radius_at_origin: 0.0, half_angle };
+                Ok(Flatten::Cone { surface, depth: depth(material_inward), cos: det::cos(half_angle) })
             }
         }
     }
@@ -85,8 +83,8 @@ impl Flatten {
     pub(crate) fn point(&self, p: Vec2) -> Result<Vec2, PanelRefusal> {
         match self {
             Flatten::Same => Ok(p),
-            Flatten::Roll(chart) => chart.point([p.y, p.x]).map(swap).map_err(refusal),
-            Flatten::Cone { chart, cos } => chart.point(cone_uv(p, *cos)).map_err(refusal),
+            Flatten::Roll { surface, depth } => chart_point(surface, *depth, [p.y, p.x]).map(|[x, y]| Vec2::new(y, x)).map_err(refusal),
+            Flatten::Cone { surface, depth, cos } => chart_point(surface, *depth, cone_uv(p, *cos)).map(|[x, y]| Vec2::new(x, y)).map_err(refusal),
         }
     }
 
@@ -95,19 +93,25 @@ impl Flatten {
     pub(crate) fn param(&self, p: Vec2, near: f64) -> Result<Vec2, PanelRefusal> {
         match self {
             Flatten::Same => Ok(p),
-            Flatten::Roll(chart) => chart.param(swap(p), 0.0).map(|[u, v]| Vec2::new(v, u)).map_err(refusal),
-            Flatten::Cone { chart, cos } => chart.param(p, -near).map(|[u, v]| Vec2::new(v / *cos, -u)).map_err(refusal),
+            Flatten::Roll { surface, depth } => chart_param(surface, *depth, [p.y, p.x], 0.0).map(|[u, v]| Vec2::new(v, u)).map_err(refusal),
+            Flatten::Cone { surface, depth, cos } => {
+                chart_param(surface, *depth, [p.x, p.y], -near).map(|[u, v]| Vec2::new(v / *cos, -u)).map_err(refusal)
+            }
         }
     }
 
     /// The parameter direction `v` at `p`, flattened (the chart's derivative there), as a unit
     /// vector; `None` where it has no length.
     pub(crate) fn dir(&self, p: Vec2, v: Vec2) -> Result<Option<Vec2>, PanelRefusal> {
-        let along = |[du, dv]: [Vec2; 2], [a, b]: [f64; 2]| du * a + dv * b;
+        let along = |[du, dv]: [[f64; 2]; 2], [a, b]: [f64; 2]| Vec2::new(du[0], du[1]) * a + Vec2::new(dv[0], dv[1]) * b;
         match self {
             Flatten::Same => Ok(v.normalized()),
-            Flatten::Roll(chart) => chart.jacobian([p.y, p.x]).map(|j| swap(along(j, [v.y, v.x])).normalized()).map_err(refusal),
-            Flatten::Cone { chart, cos } => chart.jacobian(cone_uv(p, *cos)).map(|j| along(j, [-v.y, v.x * *cos]).normalized()).map_err(refusal),
+            Flatten::Roll { surface, depth } => {
+                chart_jacobian(surface, *depth, [p.y, p.x]).map(|j| swap(along(j, [v.y, v.x])).normalized()).map_err(refusal)
+            }
+            Flatten::Cone { surface, depth, cos } => {
+                chart_jacobian(surface, *depth, cone_uv(p, *cos)).map(|j| along(j, [-v.y, v.x * *cos]).normalized()).map_err(refusal)
+            }
         }
     }
 
@@ -116,15 +120,9 @@ impl Flatten {
     /// and any curve on a cone but a ruling or a circle round its axis several cubics, each
     /// proved within [`FOLLOW_TOL`] of its image.
     pub(crate) fn region(&self, r: &Region2) -> Result<(Region2, Vec<Vec<usize>>), PanelRefusal> {
-        let kernel = Kernel::default();
         let mut origins = Vec::new();
         let mut map_loop = |lp: &Loop2| -> Result<Loop2, PanelRefusal> {
-            let (mut segs, mut from) = (Vec::new(), Vec::new());
-            for (i, s) in lp.segs.iter().enumerate() {
-                let before = segs.len();
-                self.seg(&kernel, s, &mut segs)?;
-                from.extend(std::iter::repeat_n(i, segs.len() - before));
-            }
+            let (segs, from) = self.lay(lp)?;
             origins.push(from);
             Ok(Loop2 { segs })
         };
@@ -133,33 +131,48 @@ impl Flatten {
         Ok((Region2 { outer, holes }, origins))
     }
 
-    /// The flat image of one segment of a panel's region, appended to `out`: each of its Bézier
-    /// spans laid flat by the kernel ([`flat_edge`]).
-    fn seg(&self, kernel: &Kernel, s: &Seg2, out: &mut Vec<Seg2>) -> Result<(), PanelRefusal> {
-        let (chart, labels) = match self {
-            Flatten::Same => {
-                out.push(*s);
-                return Ok(());
-            }
-            Flatten::Roll(chart) => (chart, Labels::Roll),
-            Flatten::Cone { chart, cos } => (chart, Labels::Cone(*cos)),
+    /// One loop laid flat, with the index of the segment each flat segment came from: every
+    /// Bézier span of every segment laid by the kernel in one call ([`flatten_curves`]).
+    fn lay(&self, lp: &Loop2) -> Result<(Vec<Seg2>, Vec<usize>), PanelRefusal> {
+        let (surface, depth, labels) = match self {
+            Flatten::Same => return Ok((lp.segs.clone(), (0..lp.segs.len()).collect())),
+            Flatten::Roll { surface, depth } => (surface, *depth, Labels::Roll),
+            Flatten::Cone { surface, depth, cos } => (surface, *depth, Labels::Cone(*cos)),
         };
-        // A segment the kernel's profile cannot read (an arc past two turns, a Bézier of no
-        // degree) has no spans.
-        let spans = s.spans().ok_or(PanelRefusal::ChartRefused)?;
-        for span in &spans {
-            if span.iter().any(|h| !(h[2] > 0.0)) {
-                return Err(PanelRefusal::ChartRefused);
-            }
-            let uv: Vec<[f64; 3]> = span.iter().map(|h| labels.uv(*h)).collect();
-            match flat_edge(kernel, chart, &bezier(&uv), FOLLOW_TOL).map_err(refusal)? {
-                FlatEdge::Seg { seg, .. } => out.push(labels.flat(&seg)),
-                FlatEdge::Curve { curve, .. } => out.push(labels.flat(&rebuilt(s, &curve).ok_or(PanelRefusal::ChartRefused)?)),
-                FlatEdge::Spans { spans, .. } => out.extend(spans.iter().map(|f| labels.flat(&f.seg()))),
+        let (mut curves, mut from) = (Vec::new(), Vec::new());
+        for (i, s) in lp.segs.iter().enumerate() {
+            // A segment the kernel's profile cannot read (an arc past two turns, a Bézier of no
+            // degree) has no spans.
+            for span in s.spans().ok_or(PanelRefusal::ChartRefused)? {
+                if span.iter().any(|h| !(h[2] > 0.0)) {
+                    return Err(PanelRefusal::ChartRefused);
+                }
+                curves.push(bezier(&span.iter().map(|h| labels.uv(*h)).collect::<Vec<_>>()));
+                from.push(i);
             }
         }
-        Ok(())
+        let edges = flatten_curves(surface, depth, &curves, FOLLOW_TOL).map_err(refusal)?;
+        let (mut segs, mut origins) = (Vec::new(), Vec::new());
+        for (edge, &i) in edges.iter().zip(&from) {
+            let s = lp.segs.get(i).ok_or(PanelRefusal::ChartRefused)?;
+            let before = segs.len();
+            match edge {
+                FlatEdge::Seg { seg, .. } => segs.extend(kernel_segs(std::slice::from_ref(seg)).iter().map(|f| labels.flat(f))),
+                FlatEdge::Curve { curve, .. } => segs.push(labels.flat(&rebuilt(s, curve).ok_or(PanelRefusal::ChartRefused)?)),
+                FlatEdge::Spans { spans, .. } => {
+                    let cubics: Vec<_> = spans.iter().map(|f| f.seg).collect();
+                    segs.extend(kernel_segs(&cubics).iter().map(|f| labels.flat(f)));
+                }
+            }
+            origins.extend(std::iter::repeat_n(i, segs.len() - before));
+        }
+        Ok((segs, origins))
     }
+}
+
+/// The kernel profile's segments of the record's.
+fn kernel_segs(s: &[solidcore_record::Seg2]) -> Vec<Seg2> {
+    crate::convert::segs(s)
 }
 
 /// How the sheet's parameters and flat are the kernel's (see the module header).
@@ -233,12 +246,11 @@ fn rebuilt(s: &Seg2, curve: &Curve2) -> Option<Seg2> {
         Curve2::Spline { points, .. } => points.iter().map(|&[x, y]| [x, y, 1.0]).collect(),
         Curve2::RationalSpline { homogeneous, .. } => homogeneous.clone(),
     };
-    match (s, h.as_slice()) {
+    match (*s, h.as_slice()) {
         (Seg2::Arc { .. } | Seg2::Conic { .. }, [a, apex, b]) => Some(Seg2::Conic { a: point(a), apex: point(apex), b: point(b), w: apex[2] }),
         (Seg2::Line { .. }, [a, b]) => Some(Seg2::Line { a: point(a), b: point(b) }),
         (Seg2::Cubic { .. }, [p0, p1, p2, p3]) => Some(Seg2::Cubic { p0: point(p0), p1: point(p1), p2: point(p2), p3: point(p3) }),
-        (&Seg2::Bezier { n, .. }, _) if h.len() == usize::from(n) + 1 && h.len() <= MAX_BEZIER_CTRL => {
-            let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+        (Seg2::Bezier { n, mut p }, _) if h.len() == usize::from(n) + 1 && h.len() <= p.len() => {
             for (q, c) in p.iter_mut().zip(&h) {
                 *q = point(c);
             }
@@ -248,12 +260,19 @@ fn rebuilt(s: &Seg2, curve: &Curve2) -> Option<Seg2> {
     }
 }
 
-/// The sheet's refusal for the kernel's: every [`DevelopFailure`] named, so a new one fails to
-/// compile here rather than drift to a reason.
-fn refusal(e: SolidError) -> PanelRefusal {
-    let Some(why) = e.develop_failure() else {
-        return PanelRefusal::ChartRefused;
-    };
+/// The sheet's refusal for an ops error: the kernel's reason for a development it refused, every
+/// [`DevelopFailure`] named so a new one fails to compile here rather than drift to a reason.
+fn refusal(e: Error) -> PanelRefusal {
+    match e {
+        Error::Develop(r) => failure(r.why),
+        Error::Argument => PanelRefusal::NotFinite,
+        // A record the conversion refuses, or a failure the session reports: none comes from a
+        // plane, a roll or a cone and the curves of a region.
+        _ => PanelRefusal::ChartRefused,
+    }
+}
+
+fn failure(why: DevelopFailure) -> PanelRefusal {
     match why {
         DevelopFailure::Radius { .. } | DevelopFailure::NeutralRadius { .. } => PanelRefusal::RollRadius,
         DevelopFailure::HalfAngle { .. } => PanelRefusal::ConeHalfAngle,
@@ -287,11 +306,9 @@ fn refusal(e: SolidError) -> PanelRefusal {
 
 #[cfg(test)]
 mod tests {
-    use super::{FOLLOW_TOL, Flatten, ROLL_K};
+    use super::{FOLLOW_TOL, Flatten, Loop2, ROLL_K, Region2, Seg2, Vec2, det};
     use crate::flat::plane::{Planar, from_angle};
     use crate::flat::{PanelRefusal, Sheet, Surface};
-    use solidcore::math::{Vec2, det};
-    use solidcore::prism::profile::{Loop2, Region2, Seg2};
 
     const T: f64 = 2.0;
 

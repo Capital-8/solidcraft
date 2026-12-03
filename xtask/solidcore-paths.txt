@@ -9,7 +9,7 @@
 # The feature crates (stage A of the feature-maths move) start at the count they moved with: each
 # holds maths that left solidcore and still calls it directly, until stage B ports it onto kernel-api.
 crates/smlib 300
-crates/develop 142
+crates/develop 138
 crates/features-cell-grid 44
 crates/features-fabrication 283
 crates/features-frames 71
